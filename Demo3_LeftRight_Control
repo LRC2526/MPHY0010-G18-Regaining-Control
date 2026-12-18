@@ -1,0 +1,74 @@
+#include <Mouse.h>
+
+// LEFT moved to A0 because A1 read a flat 5 V
+const byte PIN_L = A1;   // FCR  -> LEFT
+const byte PIN_R = A2;   // ECRL -> RIGHT
+
+float L_ON = 0.45, L_OFF = 0.35;   // FCR: placeholder, tune from Plotter
+float R_ON = 0.25, R_OFF = 0.17;   // ECRL: rest ~0.4 V, peak ~0.8 V
+
+const float RAIL_V = 4.5;          // above this = wiring fault, ignored
+const int MOVE_PX = 6;
+const unsigned long MOVE_MS = 10, MIN_ON_MS = 20;
+const unsigned long PRINT_MS = 50;
+const unsigned long START_DELAY_MS = 3000;
+
+float fL = 0, fR = 0;
+bool lOn = false, rOn = false, mouseOn = false;
+unsigned long lSince = 0, rSince = 0, lastMove = 0, lastPrint = 0;
+
+float readVolts(byte p){ long s=0; for(int i=0;i<3;i++) s+=analogRead(p); return s/3.0*5.0/1023.0; }
+
+bool hyst(float v, bool on, unsigned long &since, float onV, float offV){
+  unsigned long t = millis();
+  if(v > RAIL_V){ since = 0; return false; }
+  if(!on){
+    if(v > onV){ if(!since) since = t; if(t - since >= MIN_ON_MS) return true; }
+    else since = 0;
+    return false;
+  }
+  if(v < offV){ since = 0; return false; }
+  return true;
+}
+
+void setup(){
+  pinMode(LED_BUILTIN, OUTPUT);
+  for(unsigned long t0 = millis(); millis() - t0 < START_DELAY_MS; ){
+    digitalWrite(LED_BUILTIN, (millis() / 250) % 2);
+  }
+  digitalWrite(LED_BUILTIN, LOW);
+  Serial.begin(115200);
+  Mouse.begin();
+}
+
+void loop(){
+  unsigned long now = millis();
+  while(Serial.available()){
+    char c = Serial.read();
+    if(c == '1') mouseOn = true;
+    if(c == '0') mouseOn = false;
+  }
+  digitalWrite(LED_BUILTIN, mouseOn);
+
+  fL = readVolts(PIN_L);
+  fR = readVolts(PIN_R);
+  lOn = hyst(fL, lOn, lSince, L_ON, L_OFF);
+  rOn = hyst(fR, rOn, rSince, R_ON, R_OFF);
+
+  int dx = 0;
+  if(lOn && rOn) dx = (fL - L_ON > fR - R_ON) ? -MOVE_PX : MOVE_PX;
+  else if(lOn)   dx = -MOVE_PX;
+  else if(rOn)   dx =  MOVE_PX;
+
+  if(mouseOn && dx && now - lastMove >= MOVE_MS){ Mouse.move(dx, 0, 0); lastMove = now; }
+
+  if(now - lastPrint >= PRINT_MS){
+    lastPrint = now;
+    Serial.print("LEFT:");    Serial.print(fL, 3);
+    Serial.print(" RIGHT:");  Serial.print(fR, 3);
+    Serial.print(" R_ON:");   Serial.print(R_ON, 2);
+    Serial.print(" R_OFF:");  Serial.print(R_OFF, 2);
+    Serial.print(" mouse:");  Serial.println(mouseOn ? 1 : 0);
+  }
+  delay(2);
+}
