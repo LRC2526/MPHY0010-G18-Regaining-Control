@@ -1,101 +1,141 @@
 /*
-  EMG Mouse - Demo 1: Shrug to Click
+  EMG Mouse - Final: Five Channel Control
   Group 18 (Design Skills 2, Scenario 4)
 
-  Electrode placement: Upper trapezius (M. trapezius pars descendens)
+  A0 - Upper trapezius (pars descendens):        LEFT CLICK (shrug)
+  A1 - Flexor carpi radialis (FCR):              LEFT  (wrist flexion)
+  A2 - Extensor carpi radialis longus (ECRL):    RIGHT (wrist extension)
+  A3 - Biceps brachii:                           UP
+  A4 - Triceps brachii (long head):              DOWN
 
-  A shoulder shrug is used to trigger a left mouse click.
-  The muscle needs to relax before another click can be registered.
+  Built from our tested sketches:
+    click.ino     (Demo 1) -> A0 click logic and thresholds
+    upanddown.ino (Demo 2) -> A3/A4 thresholds, now on the real y-axis
+    leftright.ino          -> A1/A2 thresholds
 
-  Connections:
-  TP6 (envelope output) -> A0
-  Circuit COM -> Arduino GND
-
-  Serial Monitor: '1' to enable mouse control, '0' to disable
-  Mouse control is disabled by default.
+  Connections: each board TP6 -> its pin, all board COM -> Arduino GND
+  Serial Monitor (115200): '1' to enable mouse control, '0' to disable
+  Mouse control is disabled by default (LED on = enabled).
 */
 
-#include <Mouse.h>
+#include <Mouse.h>0
 
-const byte EMG_PIN = A0;
 
-// Thresholds based on our Serial Plotter readings
-// Resting: 0.04-0.05 V
-// Shrugging: approx. 0.10-0.18 V
-// Two separate thresholds to avoid repeated switching near the threshold
-const float ON_V  = 0.08;
-const float OFF_V = 0.055;
+// ---- Click channel (Demo 1 logic, thresholds re-measured 18 Dec) ----
+const byte  CLICK_PIN = A0;
+const float CLICK_ON = 0.42, CLICK_OFF = 0.35;   // rest 0.3, shrug 0.5
+const unsigned long CLICK_MIN_ON_MS = 40;   // reject short spikes
+const unsigned long REFRACT_MS      = 300;  // min time between clicks
+const unsigned long RELAX_MS        = 400;  // must relax before next click
 
-const bool DOUBLE_CLICK = false;        // Set to true for double click
+// ---- Movement channels: LEFT, RIGHT, UP, DOWN ----
+const byte  MOVE_PIN[4] = {A1,   A2,   A3,   A4  };
+const float MOVE_ON[4]  = {0.16, 0.19, 0.50, 0.20};   // L, R, UP, DOWN
+const float MOVE_OFF[4] = {0.14, 0.15, 0.42, 0.1};   // rest: 0.12, 0.12, 0.3, 0
+// Left/right were tuned with light smoothing (3 reads, no EMA);
+// click and up/down were tuned with 10 reads + EMA 0.6. Keep each as tested.
+const byte  MOVE_READS[4] = {3,   3,   10,  10 };
+const float MOVE_ALPHA[4] = {1.0, 1.0, 0.6, 0.6};
+const unsigned long MOVE_MIN_ON_MS = 20;
 
-// Timing values adjusted during testing
-const unsigned long MIN_ON_MS  = 40;    // Minimum activation time to reject short spikes
-const unsigned long REFRACT_MS = 300;   // Minimum interval between clicks
-const unsigned long RELAX_MS   = 400;   // Relaxation time required before the next click
+const float CLICK_ALPHA = 0.6;              // click smoothing (Demo 1)
+const float RAIL_V = 4.5;                   // above this = wiring fault, ignored
+const int   MOVE_PX = 6;                    // cursor movement per step
+const unsigned long MOVE_MS  = 10;          // min time between movements
+const unsigned long PRINT_MS = 50;          // Serial Plotter update (20 Hz)
+const unsigned long START_DELAY_MS = 3000;  // time to grab the port after reset
 
-const float ALPHA = 0.6;                // Smoothing factor
+float clickV = 0;
+bool  mouseOn = false;
+bool  clickActive = false, armed = true;
+unsigned long clickSince = 0, lastClick = 0, belowSince = 0;
 
-float emgV = 0;
-bool  mouseOn = false;                  // Enable/disable mouse control
-bool  active = false;                   // Muscle activation detected
-bool  armed  = true;                    // Ready for the next click
-unsigned long onSince = 0, lastClick = 0, belowSince = 0;
+float moveV[4] = {0, 0, 0, 0};
+bool  moveOn[4] = {false, false, false, false};
+unsigned long moveSince[4] = {0, 0, 0, 0};
+unsigned long lastMove = 0, lastPrint = 0;
 
-// Average 10 ADC readings to reduce noise
-float readVolts() {
-  long s = 0;
-  for (int i = 0; i < 10; i++) s += analogRead(EMG_PIN);
-  return (s / 10.0) * 5.0 / 1023.0;     // Convert ADC reading to voltage
+// Average n ADC readings and convert to voltage
+float readVolts(byte p, byte n){ long s=0; for(byte i=0;i<n;i++) s+=analogRead(p); return (float)s/n*5.0/1023.0; }
+
+// Hysteresis: must stay above ON for MOVE_MIN_ON_MS, stops below OFF
+bool hyst(float v, bool on, unsigned long &since, float onV, float offV){
+  unsigned long t = millis();
+  if(v > RAIL_V){ since = 0; return false; }   // stuck at 5 V: never move
+  if(!on){
+    if(v > onV){ if(!since) since = t; if(t - since >= MOVE_MIN_ON_MS) return true; }
+    else since = 0;
+    return false;
+  }
+  if(v < offV){ since = 0; return false; }
+  return true;
 }
 
-void setup() {
+void setup(){
   pinMode(LED_BUILTIN, OUTPUT);
-  Serial.begin(9600);
+  // Blink during the start-up delay so the board can be re-programmed easily
+  for(unsigned long t0 = millis(); millis() - t0 < START_DELAY_MS; ){
+    digitalWrite(LED_BUILTIN, (millis() / 250) % 2);
+  }
+  digitalWrite(LED_BUILTIN, LOW);
+  Serial.begin(115200);
   Mouse.begin();
-  emgV = readVolts();                   // Initialise with the first measured voltage
 }
 
-void loop() {
+void loop(){
   unsigned long now = millis();
 
-  // Enable or disable mouse control via Serial Monitor
-  while (Serial.available() > 0) {
+  // 1. Enable or disable mouse control via Serial Monitor
+  while(Serial.available()){
     char c = Serial.read();
-    if (c == '1') mouseOn = true;
-    if (c == '0') mouseOn = false;
+    if(c == '1') mouseOn = true;
+    if(c == '0') mouseOn = false;
+  }
+  digitalWrite(LED_BUILTIN, mouseOn);
+
+  // 2. Read and smooth all five channels
+  clickV = CLICK_ALPHA*readVolts(CLICK_PIN, 10) + (1-CLICK_ALPHA)*clickV;
+  for(int i=0;i<4;i++){
+    moveV[i]  = MOVE_ALPHA[i]*readVolts(MOVE_PIN[i], MOVE_READS[i]) + (1-MOVE_ALPHA[i])*moveV[i];
+    moveOn[i] = hyst(moveV[i], moveOn[i], moveSince[i], MOVE_ON[i], MOVE_OFF[i]);
   }
 
-  // Exponential smoothing of the EMG envelope
-  emgV = ALPHA * readVolts() + (1 - ALPHA) * emgV;
-
-  // Check how long the signal stays below the OFF threshold
-  // This prevents multiple clicks from a single sustained shrug
-  if (emgV < OFF_V) { if (belowSince == 0) belowSince = now; }
+  // 3. Click logic (Demo 1): one click per shrug, must relax before the next
+  if(clickV < CLICK_OFF){ if(belowSince == 0) belowSince = now; }
   else belowSince = 0;
-  if (!armed && belowSince && now - belowSince >= RELAX_MS) armed = true;
+  if(!armed && belowSince && now - belowSince >= RELAX_MS) armed = true;
 
-  // Detect muscle activation using hysteresis
-  if (!active && emgV > ON_V)  { active = true; onSince = now; }
-  if (active  && emgV < OFF_V) { active = false; }
+  if(!clickActive && clickV > CLICK_ON && clickV < RAIL_V) { clickActive = true; clickSince = now; }
+  if(clickActive  && (clickV < CLICK_OFF || clickV > RAIL_V)) { clickActive = false; }
 
-  // Register a click once the activation and timing conditions are met
-  if (active && armed && now - onSince >= MIN_ON_MS && now - lastClick >= REFRACT_MS) {
-    if (mouseOn) {
-      Mouse.click(MOUSE_LEFT);
-      if (DOUBLE_CLICK) { delay(60); Mouse.click(MOUSE_LEFT); }
-    }
+  if(clickActive && armed && now - clickSince >= CLICK_MIN_ON_MS && now - lastClick >= REFRACT_MS){
+    if(mouseOn) Mouse.click(MOUSE_LEFT);
     armed = false;
     lastClick = now;
   }
 
-  // LED indicates muscle activation even when mouse control is disabled
-  digitalWrite(LED_BUILTIN, active ? HIGH : LOW);
+  // 4. Movement: on each axis the muscle further above its ON threshold wins
+  int dx = 0, dy = 0;
+  if(moveOn[0] && moveOn[1]) dx = (moveV[0]-MOVE_ON[0] > moveV[1]-MOVE_ON[1]) ? -MOVE_PX : MOVE_PX;
+  else if(moveOn[0]) dx = -MOVE_PX;   // FCR: LEFT
+  else if(moveOn[1]) dx =  MOVE_PX;   // ECRL: RIGHT
 
-  // Display the EMG envelope and thresholds in Serial Plotter
-  Serial.print("A0:");     Serial.print(emgV, 3);
-  Serial.print(" ON:");    Serial.print(ON_V);
-  Serial.print(" OFF:");   Serial.print(OFF_V);
-  Serial.print(" mouse:"); Serial.println(mouseOn ? 1 : 0);
+  if(moveOn[2] && moveOn[3]) dy = (moveV[2]-MOVE_ON[2] > moveV[3]-MOVE_ON[3]) ? -MOVE_PX : MOVE_PX;
+  else if(moveOn[2]) dy = -MOVE_PX;   // Biceps: UP (screen y is negative upwards)
+  else if(moveOn[3]) dy =  MOVE_PX;   // Triceps: DOWN
 
-  delay(5);
+  if(mouseOn && (dx || dy) && now - lastMove >= MOVE_MS){ Mouse.move(dx, dy, 0); lastMove = now; }
+
+  // 5. Serial Plotter: all five envelopes, every PRINT_MS
+  if(now - lastPrint >= PRINT_MS){
+    lastPrint = now;
+    Serial.print("CLICK:");  Serial.print(clickV, 3);
+    Serial.print(" LEFT:");  Serial.print(moveV[0], 3);
+    Serial.print(" RIGHT:"); Serial.print(moveV[1], 3);
+    Serial.print(" UP:");    Serial.print(moveV[2], 3);
+    Serial.print(" DOWN:");  Serial.print(moveV[3], 3);
+    Serial.print(" mouse:"); Serial.println(mouseOn ? 1 : 0);
+  }
+
+  delay(2);
 }
